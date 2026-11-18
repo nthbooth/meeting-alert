@@ -347,7 +347,8 @@ def first_run(cfg: dict) -> bool:
     if not cfg.get("my_names") and not setup_name(cfg):
         return False
     if not raw.get("setup_complete"):
-        setup_meet(cfg)
+        if not meet_waiting_screen.WaitingScreen(m.meet_profile(cfg)).signed_in:
+            setup_meet(cfg)
         if "push" not in m.raw_config():
             setup_phone(cfg)
         set_login_item(True)
