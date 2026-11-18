@@ -1,0 +1,3 @@
+# Extra packages for building Meeting Alerts.app (see build.sh). Not needed to run the script.
+rumps>=0.4
+pyinstaller>=6.16

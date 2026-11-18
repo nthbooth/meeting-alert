@@ -1,4 +1,8 @@
-# Installing meeting-join-alert
+# Installing meeting-join-alert from source
+
+> **Most people should install the app instead:** [APP.md](APP.md), with no command line. This guide
+> runs it as a script, which is for developing it and for building the app ([BUILDING.md](BUILDING.md)).
+> Don't run both: the app offers to import and switch off a source install on first launch.
 
 This guide takes a new user from nothing to a running watcher. Allow about 15 minutes for the basic
 setup (steps 1–5). Step 6 is needed for Meet alerts; step 7 is optional.

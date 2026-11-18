@@ -41,10 +41,17 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 
 import meet_waiting_screen
 
-HERE = Path(__file__).resolve().parent
-CONFIG_PATH = Path(os.environ.get("MJA_CONFIG", HERE / "config.json"))
-TOKEN_PATH = HERE / "google_token.json"
-ALERTED_PATH = HERE / "alerted.json"  # meetings already alerted on, so a restart doesn't alert again
+__version__ = "1.0.0"
+
+# Bundled as Meeting Alerts.app: code and bundled files (client_secret.json) live inside the app, your
+# settings and sign-ins in Application Support. Run as a script: everything lives in this folder.
+FROZEN = getattr(sys, "frozen", False)
+HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+DATA_DIR = Path(os.environ.get("MJA_DATA_DIR")
+                or (Path.home() / "Library/Application Support/Meeting Alerts" if FROZEN else HERE))
+CONFIG_PATH = Path(os.environ.get("MJA_CONFIG", DATA_DIR / "config.json"))
+TOKEN_PATH = DATA_DIR / "google_token.json"
+ALERTED_PATH = DATA_DIR / "alerted.json"  # meetings already alerted on, so a restart doesn't alert again
 
 SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
 CALENDAR_API = "https://www.googleapis.com/calendar/v3"
@@ -81,6 +88,38 @@ log = logging.getLogger("meeting-join-alert")
 
 # ---------------------------------------------------------------- config / auth
 
+def raw_config() -> dict:
+    """config.json as written, without defaults or normalising."""
+    return json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
+
+
+def update_config(changes: dict, cfg: dict | None = None) -> None:
+    """Merge `changes` into config.json (atomically). If `cfg` is given, reload it in place, so anything
+    holding that dict - like the running watcher - sees the change straight away."""
+    raw = raw_config()
+    raw.update(changes)
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(raw, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_PATH)
+    if cfg is not None:
+        fresh = load_config()
+        cfg.clear()
+        cfg.update(fresh)
+
+
+def client_secret_path(cfg: dict) -> Path:
+    """Your own client_secret.json if there is one, else the one bundled with the app."""
+    name = cfg["google_client_secret"]
+    mine = DATA_DIR / name
+    return mine if mine.exists() or not FROZEN else HERE / name
+
+
+def meet_profile(cfg: dict) -> Path:
+    return DATA_DIR / cfg["meet_profile_dir"]
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULTS)
     if CONFIG_PATH.exists():
@@ -116,6 +155,7 @@ def load_google_creds() -> Credentials | None:
 
 def save_google_creds(creds: Credentials) -> None:
     # Write-then-rename so the running watcher never reads a half-written file.
+    TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = TOKEN_PATH.with_suffix(".tmp")
     tmp.write_text(creds.to_json())
     os.chmod(tmp, 0o600)
@@ -124,7 +164,7 @@ def save_google_creds(creds: Credentials) -> None:
 
 def google_sign_in(cfg: dict, timeout: int | None = None) -> Credentials:
     """Browser-based Google sign-in for calendar access. Saves and returns the new credentials."""
-    flow = InstalledAppFlow.from_client_secrets_file(str(HERE / cfg["google_client_secret"]), SCOPES)
+    flow = InstalledAppFlow.from_client_secrets_file(str(client_secret_path(cfg)), SCOPES)
     creds = flow.run_local_server(port=0, timeout_seconds=timeout, authorization_prompt_message="",
                                   success_message="Signed in. You can close this tab - meeting alerts are back on.")
     if not creds:
@@ -135,7 +175,7 @@ def google_sign_in(cfg: dict, timeout: int | None = None) -> Credentials:
 
 def waiting_screen(cfg: dict) -> meet_waiting_screen.WaitingScreen | None:
     """The waiting-screen reader, if you've signed in with --meet-login."""
-    screen = meet_waiting_screen.WaitingScreen(HERE / cfg["meet_profile_dir"])
+    screen = meet_waiting_screen.WaitingScreen(meet_profile(cfg))
     if not screen.signed_in:
         log.warning("The Meet browser isn't signed in - run --meet-login to watch Meet meetings")
         return None
@@ -148,7 +188,7 @@ def google_session(cfg: dict, interactive: bool = False) -> AuthorizedSession:
     if not creds:
         if not (interactive or sys.stdin.isatty()):
             raise SystemExit("Google sign-in missing or expired - run `meeting_join_alert.py --auth` in a terminal.")
-        secret = HERE / cfg["google_client_secret"]
+        secret = client_secret_path(cfg)
         if not secret.exists():
             raise SystemExit(f"{secret.name} not found - see docs/INSTALL.md step 3.")
         creds = google_sign_in(cfg)
@@ -552,14 +592,30 @@ class CalendarSignIn(SignIn):
         return "Click Sign in: a browser tab opens, pick your Google account and allow calendar access."
 
     def blocker(self) -> str | None:
-        secret = HERE / self.cfg["google_client_secret"]
+        secret = client_secret_path(self.cfg)
         if not secret.exists():
-            return (f"{secret.name} is missing from {HERE}, so sign-in can't run. Get it again (docs/INSTALL.md "
-                    f"step 3), then run: .venv/bin/python meeting_join_alert.py --auth")
+            return (f"{secret.name} is missing from {secret.parent}, so sign-in can't run. Get it again "
+                    f"(docs/INSTALL.md step 3), then run: .venv/bin/python meeting_join_alert.py --auth")
         return None
 
     def sign_in(self) -> None:
         google_sign_in(self.cfg, timeout=600)  # the poll loop notices the new token file
+
+    def sign_in_now(self) -> None:
+        """Sign in again on request (menu), in its own thread."""
+        if self.busy.is_set():
+            return
+        self.busy.set()
+
+        def run():
+            try:
+                self.sign_in()
+            except Exception as e:
+                log.warning("%s didn't complete: %s", self.what, e)
+            finally:
+                self.busy.clear()
+
+        threading.Thread(target=run, daemon=True).start()
 
     def session(self) -> AuthorizedSession | None:
         """The calendar session, or None while signed out."""
@@ -609,12 +665,29 @@ class MeetSignIn(SignIn):
             self.done_signing_in.clear()
             if self.screen.signed_in:
                 self.resume("Watching Google Meet meetings again.")
+        if self.busy.is_set() and self.problem is None:
+            return False  # sign-in window open (asked for from the menu); don't touch the profile
         if self.problem is None and not self.screen.signed_in:
             self.pause("is missing")
         if self.problem is not None:
             self.ask_if_due()
             return False
         return True
+
+    def sign_in_now(self) -> None:
+        """Sign in again on request (menu), without waiting for an expiry. Call from the poll thread."""
+        if self.busy.is_set():
+            return
+        self.screen.shutdown()  # free the profile for the sign-in window
+        self.busy.set()
+
+        def run():
+            try:
+                self.sign_in()
+            finally:
+                self.busy.clear()
+
+        threading.Thread(target=run, daemon=True).start()
 
     def signed_out(self) -> None:
         """Meet redirected to Google sign-in: the session has expired."""
@@ -629,8 +702,12 @@ class Watcher:
         self.cfg = cfg
         self.calendar = calendar
         self.zoom = Zoom(cfg["zoom"]) if cfg.get("zoom") else None
-        self.screen = meet_waiting_screen.WaitingScreen(HERE / cfg["meet_profile_dir"])
+        self.screen = meet_waiting_screen.WaitingScreen(meet_profile(cfg))
         self.meet = MeetSignIn(cfg, self.screen)
+        self.meet_sign_in_wanted = threading.Event()  # set from the menu; handled on the poll thread
+        self.next_meeting: tuple[datetime, str, str] | None = None  # (start, title, kind), for the menu
+        self.next_checked = 0.0
+        self.last_ok: float | None = None  # last poll that reached the calendar
         self.state: dict[str, dict] = {}
         self.alerted: dict[str, float] = {}
         if ALERTED_PATH.exists():
@@ -644,16 +721,21 @@ class Watcher:
         return name.strip().lower() in self.cfg["my_names"]
 
     def tick(self) -> None:
+        if self.meet_sign_in_wanted.is_set():
+            self.meet_sign_in_wanted.clear()
+            self.meet.sign_in_now()
         gs = self.calendar.session()
         if gs is None:
             return
         try:
             events = current_events(gs, self.cfg)
+            self.update_next_meeting(gs)
         except RefreshError as e:
             if getattr(e, "retryable", False):
                 raise
             self.calendar.failed(e)
             return
+        self.last_ok = time.time()
         live_keys = set()
         meet_ok = None  # checked once per poll, only if there's a Meet meeting
         for ev in events:
@@ -693,6 +775,21 @@ class Watcher:
         for key in set(self.state) - live_keys:
             del self.state[key]
             self.screen.close(key)
+
+    def update_next_meeting(self, gs: AuthorizedSession) -> None:
+        """The next meeting with a video link in the coming 12 hours, refreshed every 5 minutes."""
+        if time.time() - self.next_checked < 300:
+            return
+        self.next_checked = time.time()
+        now = datetime.now(timezone.utc)
+        found = None
+        for ev in events_between(gs, self.cfg, now, now + timedelta(hours=12)):
+            start = datetime.fromisoformat(ev["start"]["dateTime"].replace("Z", "+00:00"))
+            meeting = find_meeting(ev)
+            if meeting and start > now - timedelta(minutes=5):
+                found = (start, ev.get("summary") or "(untitled meeting)", meeting[0])
+                break
+        self.next_meeting = found
 
     def remind(self, ev: dict, key: str, kind: str, url: str | None, title: str) -> None:
         """Alert shortly before a Zoom/Teams meeting starts, once. Skipped if we only notice it well after the start."""
@@ -820,7 +917,7 @@ def list_tomorrow(gs: AuthorizedSession, cfg: dict) -> None:
 
 
 def peek(cfg: dict, url: str) -> None:
-    screen = meet_waiting_screen.WaitingScreen(HERE / cfg["meet_profile_dir"])
+    screen = meet_waiting_screen.WaitingScreen(meet_profile(cfg))
     if not screen.signed_in:
         raise SystemExit("Not signed in - run --meet-login first.")
     try:
@@ -829,7 +926,7 @@ def peek(cfg: dict, url: str) -> None:
         while r is None or (r.status == "no_info" and time.time() < deadline):
             time.sleep(3)
             r = screen.read("peek", url)
-        shot = HERE / "meet_peek.png"
+        shot = DATA_DIR / "meet_peek.png"
         screen.screenshot("peek", shot)
         print(f"Reading: {r}\nScreenshot: {shot}\n\nPage text:\n{screen.text('peek')[:800]}")
     finally:
@@ -865,7 +962,7 @@ def main() -> None:
         return
 
     if args.meet_login:
-        meet_waiting_screen.login(HERE / cfg["meet_profile_dir"])
+        meet_waiting_screen.login(meet_profile(cfg))
         return
 
     if args.meet_peek:
@@ -895,9 +992,15 @@ def main() -> None:
         wait_for_pushes()
         return
 
+    run_forever(watcher, cfg)
+
+
+def run_forever(watcher: Watcher, cfg: dict, stop: threading.Event | None = None) -> None:
+    """The poll loop. Returns only when `stop` is set (the app's Quit)."""
+    stop = stop or threading.Event()
     log.info("Watching calendars %s every %ss", cfg["calendar_ids"], cfg["poll_seconds"])
     last = time.time()
-    while True:
+    while not stop.is_set():
         gap = time.time() - last
         if gap > cfg["poll_seconds"] * 4:
             log.warning("Last poll was %.0fs ago (sleep or throttling?)", gap)
@@ -910,7 +1013,8 @@ def main() -> None:
                 log.warning("poll skipped: %s (will retry)", brief)
             else:
                 log.exception("poll failed")
-        time.sleep(cfg["poll_seconds"])
+        stop.wait(cfg["poll_seconds"])
+    watcher.screen.shutdown()
 
 
 if __name__ == "__main__":

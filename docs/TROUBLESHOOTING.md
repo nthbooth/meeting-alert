@@ -1,5 +1,18 @@
 # Troubleshooting
 
+## The app
+
+| Problem | Fix |
+| --- | --- |
+| *"Apple could not verify Meeting Alerts…"* | Expected the first time. See [APP.md](APP.md#apple-could-not-verify-meeting-alerts): System Settings → Privacy & Security → **Open Anyway**. |
+| *"Please drag Meeting Alerts into your Applications folder first"* | It was opened from the disk image or Downloads. Drag it to Applications and open it from there. |
+| *"Meeting Alerts is already running"* | Look for **◉** in the menu bar. |
+| No **◉** in the menu bar | Open Meeting Alerts from Applications. If the menu bar is crowded, the icon may be hidden behind the notch: quit other menu bar apps or use a menu bar manager. |
+| Icon shows **◉ !** | Click it: the first line says what's wrong (usually a sign-in to renew). |
+| Anything else | Menu → **Open log**, or `~/Library/Logs/Meeting Alerts/meeting-alerts.log`. The log messages below apply to the app too. |
+
+The rest of this page also covers the source install (`watcher.log`, `.venv/bin/python …` commands).
+
 Start with the log: `tail -50 watcher.log`. For a detailed look at what's happening right now, run
 one check with debug output:
 

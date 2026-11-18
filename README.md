@@ -1,5 +1,9 @@
 # meeting-join-alert
 
+> **Just want to use it?** Install **Meeting Alerts.app**: see **[docs/APP.md](docs/APP.md)**. No
+> command line needed. The rest of this page is for running and developing it from source.
+> To build the app and share it: [docs/BUILDING.md](docs/BUILDING.md).
+
 A small macOS background tool that watches your Google Calendar and pops up an alert:
 
 - **when someone joins a Google Meet or Zoom meeting before you have**, so you're not the one keeping
@@ -59,6 +63,8 @@ Run the Python commands with `.venv/bin/python` from this folder.
 
 | Doc | For |
 | --- | --- |
+| [docs/APP.md](docs/APP.md) | Installing and using Meeting Alerts.app (for everyone) |
+| [docs/BUILDING.md](docs/BUILDING.md) | Building the app and sharing it with colleagues |
 | [docs/INSTALL.md](docs/INSTALL.md) | Setting it up from scratch, optional extras, updating, what not to share |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every `config.json` setting |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How it works: poll loop, per-platform checks, files, security, extending it |
@@ -70,7 +76,9 @@ Run the Python commands with `.venv/bin/python` from this folder.
 | --- | --- |
 | `meeting_join_alert.py` | The watcher and CLI |
 | `meet_waiting_screen.py` | Headless-Chrome reader for Meet pre-join screens |
-| `install.sh` | Installer / service manager |
+| `install.sh` | Installer / service manager (source install) |
+| `app.py`, `macdialogs.py` | Meeting Alerts.app: menu bar, first-run setup dialogs, start at login |
+| `build.sh`, `MeetingAlerts.spec`, `requirements-app.txt` | Build the app and `.dmg` |
 | `config.example.json` | Starting point for `config.json` |
 | `requirements.txt` | Python packages |
 | `config.json`, `google_token.json`, `client_secret.json`, `meet_profile/`, `alerted.json`, `watcher.log` | Your settings, secrets and state. **Don't share these** (see INSTALL.md). |

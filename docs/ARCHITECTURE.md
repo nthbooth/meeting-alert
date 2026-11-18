@@ -5,7 +5,9 @@ Google Calendar, works out which video meetings start soon, and finds out (where
 anyone is already in them. When someone is, or when a Zoom/Teams meeting is about to start, it pops
 up an alert.
 
-There is no server, database or UI. State lives in a few small files next to the code.
+There is no server or database. It runs either as a script under launchd (source install, state
+next to the code) or as **Meeting Alerts.app**, a menu bar app (state in Application Support). Both run
+the same `Watcher`. See [The app](#the-app).
 
 ## Components
 
@@ -37,6 +39,8 @@ There is no server, database or UI. State lives in a few small files next to the
 | File | Role |
 | --- | --- |
 | `meeting_join_alert.py` | Everything except the waiting screen: config, auth, calendar, Meet and Zoom APIs, the poll loop, notifications, CLI. |
+| `app.py` | Meeting Alerts.app: first-run setup, menu bar (rumps), start at login, single instance, import of a source install. Runs the watcher on a background thread. |
+| `macdialogs.py` | Native dialogs via `osascript display dialog`, usable from any thread. |
 | `meet_waiting_screen.py` | Drives a headless Chrome (via Playwright) that keeps one tab per watched Meet open on the pre-join page and parses its text. |
 | `install.sh` | Creates the virtualenv, `config.json` and the launchd plist; starts/stops the service. |
 | `config.json` | User settings, merged over `DEFAULTS` in the script. See [CONFIGURATION.md](CONFIGURATION.md). |
@@ -184,6 +188,39 @@ alert with **Sign in** / **Later** (repeated every 2 hours while still broken). 
   meetings still in the window. Playwright is only touched from the poll thread.
 - **Startup:** the service never exits for a missing or dead token; it starts paused. `--once` and
   `--tomorrow` still exit with a message, and `--auth` always runs a fresh sign-in.
+
+## The app
+
+`app.py` wraps the same watcher in a menu bar app. PyInstaller (`MeetingAlerts.spec`, run by
+`build.sh`) bundles it with Python, Playwright's driver and `client_secret.json`.
+
+**Locations.** When frozen (`meeting_join_alert.FROZEN`), `DATA_DIR` is
+`~/Library/Application Support/Meeting Alerts` (config, tokens, `meet_profile/`, `alerted.json`) and
+`HERE` is the bundle's resources, where `client_secret_path()` finds the bundled client secret unless
+you put your own in `DATA_DIR`. The log is `~/Library/Logs/Meeting Alerts/meeting-alerts.log`
+(rotated, 1 MB × 4). `MJA_DATA_DIR` and `MJA_LOGIN_PLIST` override both, for testing.
+
+**Startup** (`main()`):
+
+1. Refuse to run from the disk image or a translocated path (unsigned apps opened from Downloads), so
+   the login item points at a stable path.
+2. Take a lock file (`DATA_DIR/.lock`) so only one copy runs. A second launch says "already running".
+3. `first_run()`: anything not done yet, each step a function also used by the menu. If a source
+   install's launchd job exists, it's offered for import (config, token, alert history, Meet
+   profile) and stopped either way. `setup_complete` in config.json marks the end, and each step is
+   skipped if already done, so quitting part-way resumes next time.
+4. Start `run_forever()` on a `poll` thread, then the rumps menu bar on the main thread.
+
+**Menu.** A 5-second timer reads `Watcher` state (`calendar.problem`, `meet.problem`, `last_ok`,
+`next_meeting`) into the status lines and the icon (`◉` / `◉ !`). Actions that show dialogs run on
+their own thread, one at a time. Settings changes go through `update_config(changes, cfg)`, which
+writes config.json atomically and reloads the shared `cfg` dict in place, so the watcher sees them
+without a restart. "Sign in to Google Meet again…" sets `Watcher.meet_sign_in_wanted`; the poll thread
+shuts the headless Chrome (Playwright must stay on that thread) and then opens the sign-in window.
+
+**Start at login.** A per-user LaunchAgent, `~/Library/LaunchAgents/at.intros.meeting-alerts.plist`,
+with `RunAtLoad` and `KeepAlive: {SuccessfulExit: false}`: it starts at login and restarts after a
+crash, but not after Quit (which exits cleanly).
 
 ## State and files on disk
 

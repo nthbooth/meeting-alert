@@ -43,8 +43,8 @@ if [[ ! -x "$DIR/.venv/bin/python" ]]; then
   "$PY" -m venv "$DIR/.venv"
 fi
 say "Installing Python packages"
-"$DIR/.venv/bin/pip" install --quiet --upgrade pip
-"$DIR/.venv/bin/pip" install --quiet -r "$DIR/requirements.txt"
+"$DIR/.venv/bin/python" -m pip install --quiet --upgrade pip
+"$DIR/.venv/bin/python" -m pip install --quiet -r "$DIR/requirements.txt"
 
 # ---- optional extras
 command -v terminal-notifier >/dev/null || warn "Optional: 'brew install terminal-notifier' makes clicking a banner open the meeting."
