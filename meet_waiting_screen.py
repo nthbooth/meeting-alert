@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -31,6 +32,10 @@ NAME_SPLIT_RE = re.compile(r",\s*(?:and\s+)?|\s+and\s+", re.I)
 EMPTY_MARKERS = ("no one else is here", "no one else is in this call", "no one is in this call")
 ME_ELSEWHERE_MARKERS = ("on another device", "you're already in this call", "you are already in this call",
                         "switch here")
+# Meet's pre-join page for a signed-out visitor: it never says who's in the call, so treat it as signed out.
+SIGNED_OUT_MARKERS = ("sign in with the google account your host invited", "what's your name?")
+# Google's session cookies; when these are gone, the profile is signed out even though the cookie file remains.
+SESSION_COOKIES = ("SID", "__Secure-1PSID", "__Secure-3PSID")
 BLOCKED_MARKERS = ("you can't join this video call", "check your meeting code", "this meeting has ended",
                    "meeting code has expired", "you can't create a meeting yourself")
 
@@ -51,6 +56,8 @@ def parse(text: str, url: str) -> Reading | None:
     for m in BLOCKED_MARKERS:
         if m in low:
             return Reading("blocked", detail=m)
+    if any(m in low for m in SIGNED_OUT_MARKERS):
+        return Reading("signed_out")
     match = IN_CALL_RE.search(text)
     if not match:
         if any(m in low for m in ME_ELSEWHERE_MARKERS):
@@ -73,6 +80,30 @@ def snippet(text: str) -> str:
     keep = [ln.strip() for ln in text.splitlines()
             if re.search(r"\b(call|here|join|waiting|host|meeting)\b", ln, re.I) and len(ln) < 120]
     return " | ".join(keep[:6])
+
+
+def has_google_session(profile_dir: Path) -> bool:
+    """Whether the Chrome profile holds an unexpired Google session cookie. Reads cookie names only (they
+    aren't encrypted), from a snapshot, so it's safe while Chrome is running."""
+    now = (time.time() + 11644473600) * 1_000_000  # Chrome stores times as microseconds since 1601
+    for db in (profile_dir / "Default" / "Cookies", profile_dir / "Default" / "Network" / "Cookies"):
+        if not db.exists():
+            continue
+        try:
+            con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+            try:
+                row = con.execute(
+                    f"SELECT 1 FROM cookies WHERE host_key = '.google.com' AND name IN "
+                    f"({','.join('?' * len(SESSION_COOKIES))}) AND (expires_utc = 0 OR expires_utc > ?) LIMIT 1",
+                    (*SESSION_COOKIES, now)).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            log.debug("Couldn't read %s: %s", db, e)
+            continue
+        if row:
+            return True
+    return False
 
 
 def chrome_version() -> str:
@@ -109,7 +140,7 @@ class WaitingScreen:
 
     @property
     def signed_in(self) -> bool:
-        return (self.profile_dir / "Default" / "Cookies").exists()
+        return has_google_session(self.profile_dir)
 
     def _context(self):
         if self._ctx is None:

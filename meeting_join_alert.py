@@ -41,7 +41,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 
 import meet_waiting_screen
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 # Bundled as Meeting Alerts.app: code and bundled files (client_secret.json) live inside the app, your
 # settings and sign-ins in Application Support. Run as a script: everything lives in this folder.
@@ -668,7 +668,9 @@ class MeetSignIn(SignIn):
         if self.busy.is_set() and self.problem is None:
             return False  # sign-in window open (asked for from the menu); don't touch the profile
         if self.problem is None and not self.screen.signed_in:
-            self.pause("is missing")
+            self.screen.shutdown()  # free the profile for the sign-in window
+            ever = (self.screen.profile_dir / "Default" / "Cookies").exists()
+            self.pause("has expired" if ever else "is missing")
         if self.problem is not None:
             self.ask_if_due()
             return False
@@ -690,7 +692,7 @@ class MeetSignIn(SignIn):
         threading.Thread(target=run, daemon=True).start()
 
     def signed_out(self) -> None:
-        """Meet redirected to Google sign-in: the session has expired."""
+        """Meet showed Google sign-in or its signed-out page: the session has expired."""
         self.screen.shutdown()  # free the profile for the sign-in window
         self.pause("has expired")
 
