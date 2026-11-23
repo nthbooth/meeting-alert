@@ -255,6 +255,13 @@ class NotAvailable(Exception):
 
 # ---------------------------------------------------------------- Zoom
 
+def zoom_configured(cfg: dict) -> bool:
+    """Zoom credentials are filled in (not missing, empty or the YOUR_... placeholders from the example)."""
+    z = cfg.get("zoom") or {}
+    return all(str(z.get(k) or "").strip() and not str(z[k]).startswith("YOUR_")
+               for k in ("account_id", "client_id", "client_secret"))
+
+
 class Zoom:
     """Server-to-Server OAuth client. Only sees meetings hosted on your own Zoom account."""
 
@@ -272,6 +279,8 @@ class Zoom:
                 auth=(self.conf["client_id"], self.conf["client_secret"]),
                 timeout=20,
             )
+            if r.status_code in (400, 401, 403):
+                raise NotAvailable(f"Zoom rejected the credentials in config.json ({r.status_code})")
             r.raise_for_status()
             body = r.json()
             self.token, self.expires = body["access_token"], time.time() + body["expires_in"]
@@ -650,26 +659,56 @@ class MeetSignIn(SignIn):
         super().__init__(cfg)
         self.screen = screen
         self.done_signing_in = threading.Event()
+        self.window: subprocess.Popen | None = None  # the Chrome sign-in window, while it's open
+        self.asked_for: set[str] = set()  # meetings we've asked about while paused
 
     def instructions(self) -> str:
+        if self.window_open():
+            return ("A Chrome sign-in window is still open but you haven't finished signing in. Click Sign in to "
+                    "open a fresh one, sign in to Google there, then quit that Chrome with Cmd-Q.")
         return ("Click Sign in: a separate Chrome window opens. Sign in to Google there, then quit that Chrome "
                 "with Cmd-Q.")
 
-    def sign_in(self) -> None:
-        meet_waiting_screen.open_sign_in_window(self.screen.profile_dir)
-        self.done_signing_in.set()
+    def window_open(self) -> bool:
+        window = self.window
+        return window is not None and window.poll() is None
 
-    def usable(self) -> bool:
-        """Whether Meet meetings can be watched right now. Call from the poll loop (Playwright's thread)."""
+    def sign_in(self) -> None:
+        """Open the sign-in window and return; reminders carry on until it's quit and the sign-in works."""
+        old = self.window
+        if old is not None and old.poll() is None:  # one left open earlier: replace it, so the new one is in front
+            self.window = None
+            old.terminate()
+            old.wait(timeout=30)
+        window = self.window = meet_waiting_screen.start_sign_in_window(self.screen.profile_dir)
+
+        def wait():
+            window.wait()
+            if self.window is window:
+                self.window = None
+                self.done_signing_in.set()
+
+        threading.Thread(target=wait, daemon=True).start()
+
+    def usable(self, key: str = "") -> bool:
+        """Whether Meet meetings can be watched right now. Call from the poll loop (Playwright's thread).
+        While paused, asks again for each new Meet meeting rather than waiting for the reminder interval."""
         if self.done_signing_in.is_set():
             self.done_signing_in.clear()
             if self.screen.signed_in:
+                self.asked_for.clear()
                 self.resume("Watching Google Meet meetings again.")
-        if self.busy.is_set() and self.problem is None:
+            else:
+                self.asked_at = 0.0  # window quit without signing in: ask again now
+        if self.problem is not None and key and key not in self.asked_for:
+            self.asked_for.add(key)
+            self.asked_at = 0.0
+        if self.window_open() and self.problem is None:
             return False  # sign-in window open (asked for from the menu); don't touch the profile
         if self.problem is None and not self.screen.signed_in:
             self.screen.shutdown()  # free the profile for the sign-in window
             ever = (self.screen.profile_dir / "Default" / "Cookies").exists()
+            self.asked_for.add(key)
             self.pause("has expired" if ever else "is missing")
         if self.problem is not None:
             self.ask_if_due()
@@ -703,7 +742,7 @@ class Watcher:
     def __init__(self, cfg: dict, calendar: CalendarSignIn):
         self.cfg = cfg
         self.calendar = calendar
-        self.zoom = Zoom(cfg["zoom"]) if cfg.get("zoom") else None
+        self.zoom = Zoom(cfg["zoom"]) if zoom_configured(cfg) else None
         self.screen = meet_waiting_screen.WaitingScreen(meet_profile(cfg))
         self.meet = MeetSignIn(cfg, self.screen)
         self.meet_sign_in_wanted = threading.Event()  # set from the menu; handled on the poll thread
@@ -762,8 +801,8 @@ class Watcher:
             if st["done"]:
                 continue
             if kind == "meet":
-                if meet_ok is None:
-                    meet_ok = self.meet.usable()
+                if meet_ok is None or (not meet_ok and key not in self.meet.asked_for):
+                    meet_ok = self.meet.usable(key)
                 if not meet_ok:
                     continue  # keep the meeting pending, so it's watched once you're signed in again
             try:
@@ -910,7 +949,7 @@ def list_tomorrow(gs: AuthorizedSession, cfg: dict) -> None:
         elif meeting[0] == "meet":
             verdict = "Meet - will alert via waiting screen" if screen else "Meet - needs --meet-login"
         else:
-            verdict = ("Zoom - 1-minute reminder, plus join alert if hosted on your Zoom account" if cfg.get("zoom")
+            verdict = ("Zoom - 1-minute reminder, plus join alert if hosted on your Zoom account" if zoom_configured(cfg)
                        else "Zoom - 1-minute reminder only")
         print(f"  {when:%H:%M}  {ev.get('summary') or '(untitled)'}")
         print(f"         {verdict}")

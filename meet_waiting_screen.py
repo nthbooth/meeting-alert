@@ -114,12 +114,24 @@ def chrome_version() -> str:
         return "140"
 
 
-def open_sign_in_window(profile_dir: Path) -> None:
-    """Open a normal (not automated) Chrome window on the dedicated profile, and wait until it's quit.
-    The headless browser must not be running on the same profile at the time."""
+def start_sign_in_window(profile_dir: Path) -> subprocess.Popen:
+    """Open a normal (not automated) Chrome window on the dedicated profile. Returns the Chrome process;
+    it ends when that Chrome is quit. The headless browser must not be running on the same profile."""
     profile_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(profile_dir, 0o700)
-    subprocess.run([CHROME, f"--user-data-dir={profile_dir}", *COMMON_ARGS, "https://accounts.google.com/"])
+    # A Chrome still open on this profile (a forgotten sign-in window) would swallow the new one: quit it.
+    stray = ["pkill", "-f", f"^{re.escape(CHROME)} .*--user-data-dir={re.escape(str(profile_dir))}( |$)"]
+    if subprocess.run(stray).returncode == 0:
+        for _ in range(50):
+            if subprocess.run(["pgrep", *stray[1:]], capture_output=True).returncode != 0:
+                break
+            time.sleep(0.2)
+    return subprocess.Popen([CHROME, f"--user-data-dir={profile_dir}", *COMMON_ARGS, "https://accounts.google.com/"])
+
+
+def open_sign_in_window(profile_dir: Path) -> None:
+    """Like start_sign_in_window, but waits until that Chrome is quit."""
+    start_sign_in_window(profile_dir).wait()
 
 
 def login(profile_dir: Path) -> None:
