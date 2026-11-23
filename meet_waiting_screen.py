@@ -82,28 +82,41 @@ def snippet(text: str) -> str:
     return " | ".join(keep[:6])
 
 
-def has_google_session(profile_dir: Path) -> bool:
-    """Whether the Chrome profile holds an unexpired Google session cookie. Reads cookie names only (they
-    aren't encrypted), from a snapshot, so it's safe while Chrome is running."""
+def session_profile(profile_dir: Path) -> str | None:
+    """The Chrome profile (Default, Profile 1, ...) holding an unexpired Google session, most recently used
+    first; None if none does. Chrome can add profiles during sign-in, so the session isn't always in Default.
+    Reads cookie names only (they aren't encrypted), from a snapshot, so it's safe while Chrome is running."""
     now = (time.time() + 11644473600) * 1_000_000  # Chrome stores times as microseconds since 1601
-    for db in (profile_dir / "Default" / "Cookies", profile_dir / "Default" / "Network" / "Cookies"):
-        if not db.exists():
+    best: tuple[int, str] | None = None
+    for db in [*profile_dir.glob("*/Cookies"), *profile_dir.glob("*/Network/Cookies")]:
+        name = db.parent.name if db.parent.name != "Network" else db.parent.parent.name
+        if name != "Default" and not name.startswith("Profile "):
             continue
         try:
             con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
             try:
                 row = con.execute(
-                    f"SELECT 1 FROM cookies WHERE host_key = '.google.com' AND name IN "
-                    f"({','.join('?' * len(SESSION_COOKIES))}) AND (expires_utc = 0 OR expires_utc > ?) LIMIT 1",
+                    f"SELECT max(last_access_utc) FROM cookies WHERE host_key = '.google.com' AND name IN "
+                    f"({','.join('?' * len(SESSION_COOKIES))}) AND (expires_utc = 0 OR expires_utc > ?)",
                     (*SESSION_COOKIES, now)).fetchone()
             finally:
                 con.close()
         except sqlite3.Error as e:
             log.debug("Couldn't read %s: %s", db, e)
             continue
-        if row:
-            return True
-    return False
+        if row and row[0] is not None and (best is None or row[0] > best[0]):
+            best = (row[0], name)
+    return best[1] if best else None
+
+
+def has_google_session(profile_dir: Path) -> bool:
+    return session_profile(profile_dir) is not None
+
+
+def profile_args(profile_dir: Path) -> list[str]:
+    """Chrome arguments that pin the profile: the signed-in one, else Default. Without this, Chrome opens
+    whichever profile it used last, so a sign-in can land in a profile the headless browser doesn't read."""
+    return [f"--profile-directory={session_profile(profile_dir) or 'Default'}"]
 
 
 def chrome_version() -> str:
@@ -126,7 +139,8 @@ def start_sign_in_window(profile_dir: Path) -> subprocess.Popen:
             if subprocess.run(["pgrep", *stray[1:]], capture_output=True).returncode != 0:
                 break
             time.sleep(0.2)
-    return subprocess.Popen([CHROME, f"--user-data-dir={profile_dir}", *COMMON_ARGS, "https://accounts.google.com/"])
+    return subprocess.Popen([CHROME, f"--user-data-dir={profile_dir}", *COMMON_ARGS, *profile_args(profile_dir),
+                             "https://accounts.google.com/"])
 
 
 def open_sign_in_window(profile_dir: Path) -> None:
@@ -164,7 +178,8 @@ class WaitingScreen:
                 str(self.profile_dir),
                 channel="chrome",
                 headless=True,
-                args=[*COMMON_ARGS, "--mute-audio", "--disable-blink-features=AutomationControlled"],
+                args=[*COMMON_ARGS, *profile_args(self.profile_dir), "--mute-audio",
+                      "--disable-blink-features=AutomationControlled"],
                 ignore_default_args=["--enable-automation"],
                 locale="en-GB",
                 viewport={"width": 1280, "height": 800},

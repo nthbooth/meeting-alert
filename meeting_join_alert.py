@@ -707,7 +707,7 @@ class MeetSignIn(SignIn):
             return False  # sign-in window open (asked for from the menu); don't touch the profile
         if self.problem is None and not self.screen.signed_in:
             self.screen.shutdown()  # free the profile for the sign-in window
-            ever = (self.screen.profile_dir / "Default" / "Cookies").exists()
+            ever = any(self.screen.profile_dir.glob("*/Cookies"))
             self.asked_for.add(key)
             self.pause("has expired" if ever else "is missing")
         if self.problem is not None:
