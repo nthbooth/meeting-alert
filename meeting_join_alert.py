@@ -661,8 +661,14 @@ class MeetSignIn(SignIn):
         self.done_signing_in = threading.Event()
         self.window: subprocess.Popen | None = None  # the Chrome sign-in window, while it's open
         self.asked_for: set[str] = set()  # meetings we've asked about while paused
+        self.reauth_url: str | None = None  # meeting where Meet asked for the password again
+        self.confirming = False  # signed in after a password request: not "working" until a meeting page loads
 
     def instructions(self) -> str:
+        if self.reauth_url:
+            return ("You're still signed in, but Google wants your password again before Meet shows who's "
+                    "waiting. Click Sign in: Chrome opens the meeting's page. Enter your password there (you "
+                    "won't join the call), then quit that Chrome with Cmd-Q.")
         if self.window_open():
             return ("A Chrome sign-in window is still open but you haven't finished signing in. Click Sign in to "
                     "open a fresh one, sign in to Google there, then quit that Chrome with Cmd-Q.")
@@ -680,7 +686,8 @@ class MeetSignIn(SignIn):
             self.window = None
             old.terminate()
             old.wait(timeout=30)
-        window = self.window = meet_waiting_screen.start_sign_in_window(self.screen.profile_dir)
+        window = self.window = meet_waiting_screen.start_sign_in_window(
+            self.screen.profile_dir, *([self.reauth_url] if self.reauth_url else []))
 
         def wait():
             window.wait()
@@ -697,7 +704,11 @@ class MeetSignIn(SignIn):
             self.done_signing_in.clear()
             if self.screen.signed_in:
                 self.asked_for.clear()
-                self.resume("Watching Google Meet meetings again.")
+                if self.reauth_url:  # cookies say nothing about Meet's password check: wait for a meeting page
+                    log.info("Checking that Meet accepts the sign-in")
+                    self.problem, self.confirming = None, True
+                else:
+                    self.resume("Watching Google Meet meetings again.")
             else:
                 self.asked_at = 0.0  # window quit without signing in: ask again now
         if self.problem is not None and key and key not in self.asked_for:
@@ -730,10 +741,21 @@ class MeetSignIn(SignIn):
 
         threading.Thread(target=run, daemon=True).start()
 
-    def signed_out(self) -> None:
-        """Meet showed Google sign-in or its signed-out page: the session has expired."""
+    def signed_out(self, reauth_url: str | None = None) -> None:
+        """Meet showed Google sign-in or its signed-out page: the session has expired. With reauth_url,
+        the session is fine but Meet wants the password again before it shows that meeting."""
         self.screen.shutdown()  # free the profile for the sign-in window
-        self.pause("has expired")
+        self.confirming = False
+        self.reauth_url = reauth_url
+        self.pause("needs your password again" if reauth_url else "has expired")
+
+    def confirmed(self) -> None:
+        """A meeting's page loaded past Google sign-in."""
+        if self.confirming:
+            self.confirming, self.reauth_url = False, None
+            log.info("%s working again", self.what)
+            notify(f"{self.what} is working again", "Meeting alerts are back on. Watching Google Meet meetings again.",
+                   None, {**self.cfg, "style": "banner"})
 
 
 # ---------------------------------------------------------------- main loop
@@ -859,9 +881,10 @@ class Watcher:
         if r is None:
             return  # still loading
         log.debug("waiting screen '%s': %s", title, r)
-        if r.status == "signed_out":
-            self.meet.signed_out()
+        if r.status in ("signed_out", "reauth"):
+            self.meet.signed_out(url if r.status == "reauth" else None)
             return
+        self.meet.confirmed()
         if r.status == "blocked":
             raise NotAvailable(f"Meet says '{r.detail}'")
         if r.status == "no_info":

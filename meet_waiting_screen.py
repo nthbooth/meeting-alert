@@ -42,7 +42,7 @@ BLOCKED_MARKERS = ("you can't join this video call", "check your meeting code", 
 
 @dataclass
 class Reading:
-    status: str  # "ok", "empty", "me_elsewhere", "no_info", "blocked", "signed_out"
+    status: str  # "ok", "empty", "me_elsewhere", "no_info", "blocked", "signed_out", "reauth"
     names: list[str] = field(default_factory=list)
     others: int = 0
     detail: str = ""
@@ -51,6 +51,10 @@ class Reading:
 def parse(text: str, url: str) -> Reading | None:
     """Interpret the waiting-screen text. None means nothing recognisable yet (still loading)."""
     if "accounts.google.com" in url:
+        # Signed in, but Meet wants the password again before it shows a meeting ("verify that it's you").
+        # The session cookies stay valid, so only entering the password on a meeting page clears this.
+        if "meet.google.com%2Freauth" in url or "verify that it's you" in text.lower():
+            return Reading("reauth")
         return Reading("signed_out")
     low = text.lower()
     for m in BLOCKED_MARKERS:
@@ -127,7 +131,7 @@ def chrome_version() -> str:
         return "140"
 
 
-def start_sign_in_window(profile_dir: Path) -> subprocess.Popen:
+def start_sign_in_window(profile_dir: Path, url: str = "https://accounts.google.com/") -> subprocess.Popen:
     """Open a normal (not automated) Chrome window on the dedicated profile. Returns the Chrome process;
     it ends when that Chrome is quit. The headless browser must not be running on the same profile."""
     profile_dir.mkdir(mode=0o700, exist_ok=True)
@@ -139,8 +143,7 @@ def start_sign_in_window(profile_dir: Path) -> subprocess.Popen:
             if subprocess.run(["pgrep", *stray[1:]], capture_output=True).returncode != 0:
                 break
             time.sleep(0.2)
-    return subprocess.Popen([CHROME, f"--user-data-dir={profile_dir}", *COMMON_ARGS, *profile_args(profile_dir),
-                             "https://accounts.google.com/"])
+    return subprocess.Popen([CHROME, f"--user-data-dir={profile_dir}", *COMMON_ARGS, *profile_args(profile_dir), url])
 
 
 def open_sign_in_window(profile_dir: Path) -> None:
